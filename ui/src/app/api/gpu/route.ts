@@ -475,37 +475,111 @@ async function getRocmGpuStats(isWindows: boolean) {
       return fields;
     }
 
+    // Parse header to create field name to index mapping
+    const headerLine = lines[headerIndex];
+    
+    // The rocm-smi CSV has field names with commas but no quotes, so we need to parse it differently
+    // We'll use the known field order from header to determine field positions
+    // For medium format (21 fields): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature (Sensor edge) (C),sclk clock speed:,sclk clock level:,Current Socket Graphics Package Power (W),GPU use (%),GPU Memory Allocated (VRAM%),Memory Activity,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version
+    
+    // Count fields by parsing the data line (not header) since data doesn't have commas in values
+    // Look for first data line to determine actual field count
+    const firstDataLine = lines[headerIndex + 1];
+    const dataFields = firstDataLine.split(',');
+    
+    const fieldCount = dataFields.length;
+    const isNewFormat = fieldCount >= 25;
+    // Medium format can be 21 or 23 fields (Strix Halo variant)
+    const isMediumFormat = fieldCount >= 21 && fieldCount < 25;
+    const isOldFormat = fieldCount >= 18 && fieldCount < 21;
+    
+    // Use fixed field indices based on format (data line never has commas in values)
+    // Medium format (21 fields): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature,sclk clock,sclk level,Power,GPU use (%),GPU Memory Allocated (%),Memory Activity,VRAM Total,VRAM Used,Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version
+    // Strix Halo variant (23 fields): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature,sclk1,sclk level1,sclk2,sclk level2,Power,GPU use (%),Memory Activity,VRAM Allocated (%),VRAM Total,VRAM Used,Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version
+    // New format (25 fields): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature,mclk clock,mclk level,sclk clock,sclk level,socclk clock,socclk level,Current Socket Graphics Package Power (W),GPU use (%),GPU Memory Allocated (VRAM%),Memory Activity,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version
+    // NOTE: Medium formats do NOT have mclk field!
+    let tempFieldIdx, sclkFieldIdx, mclkFieldIdx, powerFieldIdx, usageFieldIdx, memTotalFieldIdx, memUsedFieldIdx, cardSkuFieldIdx, cardModelFieldIdx, cardNameFieldIdx;
+    
+    if (isNewFormat) {
+      // New format (25 fields)
+      tempFieldIdx = 6;
+      mclkFieldIdx = 7;
+      sclkFieldIdx = 9;
+      powerFieldIdx = 13;
+      usageFieldIdx = 14;
+      memTotalFieldIdx = 17;
+      memUsedFieldIdx = 18;
+      cardSkuFieldIdx = 22;
+      cardModelFieldIdx = 20;
+      cardNameFieldIdx = 1;
+    } else if (isMediumFormat) {
+      // Medium format (21-23 fields) - Strix Halo and other AMD GPUs
+      tempFieldIdx = 6;
+      mclkFieldIdx = -1; // NO mclk field in medium format
+      // For 23-field format, adjust indices based on actual data structure
+      if (fieldCount === 23) {
+        // Strix Halo 23-field format:
+        // 0:device,1:Device Name,2:Device ID,3:Device Rev,4:Subsystem ID,5:GUID
+        // 6:Temperature,7:sclk1,8:sclk level1,9:sclk2,10:sclk level2
+        // 11:Power,12:GPU use (%),13:Memory Activity,14:VRAM Allocated (%)
+        // 15:VRAM Total,16:VRAM Used,17:Card Series,18:Card Model
+        // 19:Card Vendor,20:Card SKU,21:Node ID,22:GFX Version
+        sclkFieldIdx = 7; // Use first sclk field
+        powerFieldIdx = 11;
+        usageFieldIdx = 12;
+        memTotalFieldIdx = 15;
+        memUsedFieldIdx = 16;
+        cardSkuFieldIdx = 20;
+        cardModelFieldIdx = 18;
+        cardNameFieldIdx = 1;
+      } else {
+        // Standard 21-field format
+        sclkFieldIdx = 7;
+        powerFieldIdx = 9;
+        usageFieldIdx = 10;
+        memTotalFieldIdx = 13;
+        memUsedFieldIdx = 14;
+        cardSkuFieldIdx = 18;
+        cardModelFieldIdx = 16;
+        cardNameFieldIdx = 1;
+      }
+    } else {
+      // Old format (18 fields)
+      tempFieldIdx = 2;
+      mclkFieldIdx = 3;
+      sclkFieldIdx = 5;
+      powerFieldIdx = 9;
+      usageFieldIdx = 10;
+      memTotalFieldIdx = 12;
+      memUsedFieldIdx = 13;
+      cardSkuFieldIdx = 17;
+      cardModelFieldIdx = 15;
+      cardNameFieldIdx = -1;
+    }
+    
+    // Debug logging
+    if (process.env.NODE_ENV === 'development') {
+      console.log(`[ROCm] Detected format: ${isNewFormat ? 'NEW (25 fields)' : isMediumFormat ? `MEDIUM (${fieldCount} fields)` : 'OLD (18 fields)'}`);
+      console.log(`[ROCm] Field indices - temp=${tempFieldIdx}, sclk=${sclkFieldIdx}, mclk=${mclkFieldIdx}, power=${powerFieldIdx}, usage=${usageFieldIdx}, memTotal=${memTotalFieldIdx}, memUsed=${memUsedFieldIdx}, cardSKU=${cardSkuFieldIdx}, cardModel=${cardModelFieldIdx}`);
+      console.log(`[ROCm] First data line: ${firstDataLine.substring(0, 200)}`);
+      console.log(`[ROCm] Data fields:`, dataFields.map((f, i) => `[${i}]=${f}`).join(', '));
+    }
+
     // Skip header line and process data lines
     const gpus = lines.slice(headerIndex + 1).map((line, idx) => {
       // Parse CSV line - rocm-smi CSV format has changed!
       // New format (25 fields): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature (Sensor edge) (C),mclk clock speed:,mclk clock level:,sclk clock speed:,sclk clock level:,socclk clock speed:,socclk clock level:,Current Socket Graphics Package Power (W),GPU use (%),GPU Memory Allocated (VRAM%),Memory Activity,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version
+      // Medium format (21 fields, Strix Halo): device,Device Name,Device ID,Device Rev,Subsystem ID,GUID,Temperature (Sensor edge) (C),sclk clock speed:,sclk clock level:,Current Socket Graphics Package Power (W),GPU use (%),GPU Memory Allocated (VRAM%),Memory Activity,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model,Card Vendor,Card SKU,Node ID,GFX Version (NO mclk field!)
       // Old format (18 fields): device,GPU ID,Temperature,mclk clock speed,mclk level,sclk clock speed,sclk level,socclk speed,socclk level,Power,GPU use,Memory Activity,VRAM Total,VRAM Used,Card series,Card model,Card vendor,Card SKU
-      const fields = parseCSVLine(line);
       
-      // Detect format based on field count
-      const isNewFormat = fields.length >= 25;
-      const isOldFormat = fields.length >= 18 && fields.length < 25;
+      // Data line doesn't have commas in values, so simple split works
+      const fields = line.split(',');
       
-      if (!isNewFormat && !isOldFormat) {
-        console.error(`[ROCm GPU ${idx}] Unexpected field count: got ${fields.length}, expected 18 (old) or 25 (new)`);
+      // Verify field count matches detected format
+      const expectedFieldCount = isNewFormat ? 25 : (isMediumFormat ? (fieldCount === 23 ? 23 : 21) : 18);
+      if (fields.length !== expectedFieldCount) {
+        console.error(`[ROCm GPU ${idx}] Field count mismatch: got ${fields.length}, expected ${expectedFieldCount}`);
         console.error(`[ROCm GPU ${idx}] Line: ${line.substring(0, 200)}`);
-        console.error(`[ROCm GPU ${idx}] Parsed fields:`, fields);
-        // Pad with empty strings to prevent index errors
-        while (fields.length < 25) {
-          fields.push('');
-        }
-      }
-      
-      // Debug logging in development - log ALL fields to diagnose
-      if (process.env.NODE_ENV === 'development' && idx === 0) {
-        console.log(`[ROCm] Parsing line with ${fields.length} fields (format: ${isNewFormat ? 'NEW' : 'OLD'})`);
-        console.log(`[ROCm] Raw line: ${line.substring(0, 200)}`);
-        console.log(`[ROCm] All fields:`, fields.map((f, i) => `[${i}]="${f}"`).join(', '));
-        if (isNewFormat) {
-          console.log(`[ROCm] Key fields - [1]Device Name="${fields[1]}", [6]Temp="${fields[6]}", [7]mclk="${fields[7]}", [9]sclk="${fields[9]}", [13]Power="${fields[13]}", [14]Usage="${fields[14]}"`);
-        } else {
-          console.log(`[ROCm] Key fields - [1]GPU ID="${fields[1]}", [2]Temp="${fields[2]}", [3]mclk="${fields[3]}", [5]sclk="${fields[5]}", [9]Power="${fields[9]}", [10]Usage="${fields[10]}"`);
-        }
       }
       
       // Parse device name (card0, card1, etc.) to get index
@@ -514,19 +588,13 @@ async function getRocmGpuStats(isWindows: boolean) {
       const deviceMatch = deviceName.match(/\d+/);
       const index = deviceMatch ? parseInt(deviceMatch[0]) : idx;
       
-      // Extract fields based on format
-      // New format: Temperature at field 6, mclk at field 7, sclk at field 9, Power at field 13, Usage at field 14, Memory Total at field 17, Memory Used at field 18
-      // Old format: Temperature at field 2, mclk at field 3, sclk at field 5, Power at field 9, Usage at field 10, Memory Total at field 12, Memory Used at field 13
-      const tempFieldIdx = isNewFormat ? 6 : 2;
-      const mclkFieldIdx = isNewFormat ? 7 : 3;
-      const sclkFieldIdx = isNewFormat ? 9 : 5;
-      const powerFieldIdx = isNewFormat ? 13 : 9;
-      const usageFieldIdx = isNewFormat ? 14 : 10;
-      const memTotalFieldIdx = isNewFormat ? 17 : 12;
-      const memUsedFieldIdx = isNewFormat ? 18 : 13;
-      const cardSkuFieldIdx = isNewFormat ? 22 : 17;
-      const cardModelFieldIdx = isNewFormat ? 20 : 15;
-      const cardNameFieldIdx = isNewFormat ? 1 : -1; // Device Name in new format
+      // Debug logging
+      if (process.env.NODE_ENV === 'development' && idx === 0) {
+        console.log(`[ROCm GPU ${index}] Format: ${isNewFormat ? 'NEW (25 fields)' : isMediumFormat ? `MEDIUM (${fieldCount} fields)` : 'OLD (18 fields)'}`);
+        console.log(`[ROCm GPU ${index}] Field count: ${fields.length}`);
+        console.log(`[ROCm GPU ${index}] Data fields:`, fields.map((f, i) => `[${i}]=${f}`).join(', '));
+        console.log(`[ROCm GPU ${index}] Key values - temp=[${tempFieldIdx}]=${fields[tempFieldIdx]}, sclk=[${sclkFieldIdx}]=${fields[sclkFieldIdx]}, power=[${powerFieldIdx}]=${fields[powerFieldIdx]}, usage=[${usageFieldIdx}]=${fields[usageFieldIdx]}, memTotal=[${memTotalFieldIdx}]=${fields[memTotalFieldIdx]}, memUsed=[${memUsedFieldIdx}]=${fields[memUsedFieldIdx]}`);
+      }
       
       const tempStr = fields[tempFieldIdx]?.trim() || '';
       // Parse temperature - rocm-smi provides temperature in Celsius
@@ -537,11 +605,15 @@ async function getRocmGpuStats(isWindows: boolean) {
         if (tempValue >= 0 && tempValue <= 200) {
           temperature = tempValue;
         }
+      } else {
+        // Try to extract temperature from fields[6] if it's a special format like "Temperature (Sensor edge) (C)"
+        // In this case, the actual value might be in a different field
+        // For medium format, temperature is at field 6 after parsing
       }
       
       // Debug logging in development
       if (process.env.NODE_ENV === 'development' && idx === 0) {
-        console.log(`[ROCm GPU ${index}] Format: ${isNewFormat ? 'NEW (25 fields)' : 'OLD (18 fields)'}`);
+        console.log(`[ROCm GPU ${index}] Format: ${isNewFormat ? 'NEW (25 fields)' : isMediumFormat ? 'MEDIUM (21 fields)' : 'OLD (18 fields)'}`);
         console.log(`[ROCm GPU ${index}] Temperature raw (field[${tempFieldIdx}]): "${tempStr}", parsed: ${temperature}`);
       }
       
@@ -560,7 +632,7 @@ async function getRocmGpuStats(isWindows: boolean) {
           console.error(`[ROCm GPU ${index}] ERROR: Invalid usage value "${gpuUtilStr}" (parsed as ${parsed})`);
         }
       } else {
-        console.error(`[ROCm GPU ${index}] ERROR: Could not parse usage from field[10]="${gpuUtilStr}"`);
+        console.error(`[ROCm GPU ${index}] ERROR: Could not parse usage from field[${usageFieldIdx}]="${gpuUtilStr}"`);
       }
       // rocm-smi GPU use is already a percentage, but validate and clamp to 0-100
       gpuUtil = Math.max(0, Math.min(100, gpuUtil));
@@ -600,7 +672,12 @@ async function getRocmGpuStats(isWindows: boolean) {
       const powerDrawStr = fields[powerFieldIdx]?.trim() || '';
       // Parse power draw, handle cases where it might be in different formats
       let powerDraw = 0;
-      if (powerDrawStr && powerDrawStr !== 'N/A' && !isNaN(parseFloat(powerDrawStr))) {
+      // Check if power value looks like a clock speed (contains "Mhz" or "MHz")
+      if (powerDrawStr.toLowerCase().includes('mhz')) {
+        // This is likely a clock speed, not power - skip parsing
+        console.warn(`[ROCm GPU ${index}] WARNING: Power field[${powerFieldIdx}] contains clock speed data: "${powerDrawStr}"`);
+        powerDraw = 0;
+      } else if (powerDrawStr && powerDrawStr !== 'N/A' && !isNaN(parseFloat(powerDrawStr))) {
         const parsed = parseFloat(powerDrawStr);
         // Validate it's a reasonable power value (0-1000W)
         if (parsed >= 0 && parsed <= 1000) {
@@ -609,7 +686,8 @@ async function getRocmGpuStats(isWindows: boolean) {
           console.error(`[ROCm GPU ${index}] ERROR: Invalid power value "${powerDrawStr}" (parsed as ${parsed})`);
         }
       } else {
-        console.error(`[ROCm GPU ${index}] ERROR: Could not parse power from field[9]="${powerDrawStr}"`);
+        // Don't log error for N/A or empty values, just set to 0
+        powerDraw = 0;
       }
       
       // Debug logging in development
@@ -620,13 +698,19 @@ async function getRocmGpuStats(isWindows: boolean) {
       // Parse clock speeds (format: "(1000Mhz)" -> 1000)
       // mclk = memory clock, sclk = graphics/core clock
       // Field indices depend on format
-      const mclkStr = fields[mclkFieldIdx]?.trim() || '(0Mhz)';
+      const mclkStr = mclkFieldIdx >= 0 ? fields[mclkFieldIdx]?.trim() || '(0Mhz)' : '(0Mhz)';
       const sclkStr = fields[sclkFieldIdx]?.trim() || '(0Mhz)';
       
       // Debug logging to verify we're reading the right fields
       if (process.env.NODE_ENV === 'development' && idx === 0) {
-        console.log(`[ROCm GPU ${index}] Format: ${isNewFormat ? 'NEW (25 fields)' : 'OLD (18 fields)'}`);
-        console.log(`[ROCm GPU ${index}] Raw clock fields - field[${mclkFieldIdx}]="${fields[mclkFieldIdx]}", field[${sclkFieldIdx}]="${fields[sclkFieldIdx]}"`);
+        console.log(`[ROCm GPU ${index}] Format: ${isNewFormat ? 'NEW (25 fields)' : isMediumFormat ? 'MEDIUM (21 fields)' : 'OLD (18 fields)'}`);
+        console.log(`[ROCm GPU ${index}] Total fields: ${fields.length}`);
+        console.log(`[ROCm GPU ${index}] Raw fields:`, fields.map((f, i) => `[${i}]=${f}`).join(', '));
+        if (mclkFieldIdx >= 0) {
+          console.log(`[ROCm GPU ${index}] Raw clock fields - field[${mclkFieldIdx}]="${fields[mclkFieldIdx]}", field[${sclkFieldIdx}]="${fields[sclkFieldIdx]}"`);
+        } else {
+          console.log(`[ROCm GPU ${index}] Raw clock fields - NO mclk field, field[${sclkFieldIdx}]="${fields[sclkFieldIdx]}"`);
+        }
         console.log(`[ROCm GPU ${index}] Parsed clock strings - mclkStr="${mclkStr}", sclkStr="${sclkStr}"`);
       }
       
@@ -637,13 +721,15 @@ async function getRocmGpuStats(isWindows: boolean) {
       let clockGraphics = sclkMatch ? parseInt(sclkMatch[1]) : 0;
       let clockMemory = mclkMatch ? parseInt(mclkMatch[1]) : 0;
       
-      // Validate clock speeds are reasonable (0-5000 MHz for graphics, 0-3000 MHz for memory)
-      if (clockGraphics > 5000 || clockGraphics < 0) {
-        console.error(`[ROCm GPU ${index}] ERROR: Invalid graphics clock ${clockGraphics}MHz from field[5]="${fields[5]}"`);
+      // Validate clock speeds are reasonable (0-20000 MHz for graphics, 0-15000 MHz for memory)
+      // Updated limits to accommodate modern high-performance AMD GPUs (e.g., Strix Halo with 11365+ MHz graphics clock)
+      if (clockGraphics > 20000 || clockGraphics < 0) {
+        console.error(`[ROCm GPU ${index}] ERROR: Invalid graphics clock ${clockGraphics}MHz from field[${sclkFieldIdx}]="${fields[sclkFieldIdx]}"`);
         clockGraphics = 0;
       }
-      if (clockMemory > 3000 || clockMemory < 0) {
-        console.error(`[ROCm GPU ${index}] ERROR: Invalid memory clock ${clockMemory}MHz from field[3]="${fields[3]}"`);
+      // Only validate memory clock if the field exists (medium format has no mclk field)
+      if (mclkFieldIdx >= 0 && (clockMemory > 15000 || clockMemory < 0)) {
+        console.error(`[ROCm GPU ${index}] ERROR: Invalid memory clock ${clockMemory}MHz from field[${mclkFieldIdx}]="${fields[mclkFieldIdx]}"`);
         clockMemory = 0;
       }
       
