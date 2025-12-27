@@ -4,9 +4,28 @@ from typing import List, Optional, Literal, Tuple, Union, TYPE_CHECKING, Dict
 import random
 
 import torch
-import torchaudio
 
 from toolkit.prompt_utils import PromptEmbeds
+
+# torchaudio is optional - only import lazily when needed to avoid C++ crashes
+# during module import. torchaudio may not be available or compatible with all systems.
+TORCHAUDIO_AVAILABLE = False
+_torchaudio_module = None
+
+def _get_torchaudio():
+    """Lazily import torchaudio only when needed."""
+    global TORCHAUDIO_AVAILABLE, _torchaudio_module
+    if TORCHAUDIO_AVAILABLE and _torchaudio_module is not None:
+        return _torchaudio_module
+    try:
+        import torchaudio as ta
+        TORCHAUDIO_AVAILABLE = True
+        _torchaudio_module = ta
+        return ta
+    except (ImportError, Exception) as e:
+        TORCHAUDIO_AVAILABLE = False
+        _torchaudio_module = None
+        raise ImportError(f"torchaudio is not available: {e}")
 
 ImgExt = Literal['jpg', 'png', 'webp']
 
@@ -1155,6 +1174,7 @@ class GenerateImageConfig:
                 raise ValueError(f"Unsupported video format {self.output_ext}")
         elif self.output_ext in ['wav', 'mp3']:
             # save audio file
+            torchaudio = _get_torchaudio()
             torchaudio.save(
                 self.get_image_path(count, max_count), 
                 image[0].to('cpu'),
@@ -1334,5 +1354,3 @@ def validate_configs(
     
     if train_config.diff_output_preservation and train_config.blank_prompt_preservation:
         raise ValueError("Cannot use both differential output preservation and blank prompt preservation at the same time. Please set one of them to False.")
-
-    
